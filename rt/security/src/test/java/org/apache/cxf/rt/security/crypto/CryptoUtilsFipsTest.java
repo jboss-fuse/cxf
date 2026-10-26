@@ -18,6 +18,7 @@
  */
 package org.apache.cxf.rt.security.crypto;
 
+import java.lang.reflect.Field;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.security.Provider;
@@ -28,88 +29,61 @@ import org.apache.cxf.helpers.JavaUtils;
 import org.junit.Test;
 
 import static org.junit.Assert.assertArrayEquals;
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 public class CryptoUtilsFipsTest {
-    @Test
-    public void testFipsWithoutExplicitProvider() throws Exception {
-        assertNoBouncyCastleProvider(null, null);
-    }
 
     @Test
-    public void testFipsWithUnavailableProvider() throws Exception {
-        assertNull(Security.getProvider("UnavailableFIPS"));
-        assertNoBouncyCastleProvider("UnavailableFIPS",
-                                    "The security provider UnavailableFIPS selected via fips.security.provider"
-                                    + " system property is not available in java.security.Security.");
-    }
-
-    @Test
-    public void testFipsWithAlternativeProvider() throws Exception {
-        Provider provider = new Provider("AlternativeFIPS", "1.0", "Test FIPS provider") {
-            private static final long serialVersionUID = 1L;
-        };
-        assertTrue(Security.addProvider(provider) > 0);
-        try {
-            assertNoBouncyCastleProvider(provider.getName(), null);
-        } finally {
-            Security.removeProvider(provider.getName());
-        }
-    }
-
-    private void assertNoBouncyCastleProvider(String provider, String expectedError) throws Exception {
-        String originalFipsEnabled = System.getProperty("fips.enabled");
-        String originalFipsProvider = System.getProperty("fips.security.provider");
-        Provider[] originalProviders = Security.getProviders();
-        boolean[] bouncyCastleRequested = {false};
-        URL[] urls = {
+    public void testFipsInitializationUsesConfiguredProviders() throws Exception {
+        Provider[] providers = Security.getProviders();
+        URL[] locations = {
             CryptoUtils.class.getProtectionDomain().getCodeSource().getLocation(),
             JavaUtils.class.getProtectionDomain().getCodeSource().getLocation()
         };
-        // Isolate static initialization from other tests and exclude optional providers.
-        try (URLClassLoader loader = new URLClassLoader(urls, ClassLoader.getPlatformClassLoader()) {
-            @Override
-            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-                if (name.startsWith("org.bouncycastle.")) {
-                    bouncyCastleRequested[0] = true;
-                    throw new ClassNotFoundException(name);
-                }
-                return super.loadClass(name, resolve);
-            }
-        }) {
-            System.setProperty("fips.enabled", "true");
-            setProperty("fips.security.provider", provider);
-            Class<?> javaUtils = Class.forName(JavaUtils.class.getName(), true, loader);
-            assertEquals(Boolean.TRUE, javaUtils.getMethod("isFIPSEnabled").invoke(null));
-            assertEquals(provider, javaUtils.getMethod("getFIPSSecurityProvider").invoke(null));
+        // Isolate the static FIPS state and CryptoUtils initialization from other tests.
+        try (ProviderTrackingClassLoader loader = new ProviderTrackingClassLoader(locations)) {
+            Class<?> javaUtils = loader.loadClass(JavaUtils.class.getName());
+            Field enabled = javaUtils.getDeclaredField("isFIPSEnabled");
+            enabled.setAccessible(true);
+            enabled.setBoolean(null, true);
+            Field provider = javaUtils.getDeclaredField("fipsSecurityProvider");
+            provider.setAccessible(true);
+            provider.set(null, null);
 
-            if (expectedError != null) {
-                ExceptionInInitializerError error = assertThrows(ExceptionInInitializerError.class,
-                    () -> Class.forName(CryptoUtils.class.getName(), true, loader));
-                assertTrue(error.getCause() instanceof IllegalStateException);
-                assertTrue(error.getCause().getMessage(), error.getCause().getMessage().startsWith(expectedError));
-            } else {
-                Class<?> cryptoUtils = Class.forName(CryptoUtils.class.getName(), true, loader);
-                byte[] random = (byte[])cryptoUtils.getMethod("generateSecureRandomBytes", int.class).invoke(null, 32);
-                assertEquals(32, random.length);
-            }
-            assertFalse("FIPS mode must not attempt to load Bouncy Castle", bouncyCastleRequested[0]);
-            assertArrayEquals(originalProviders, Security.getProviders());
-        } finally {
-            setProperty("fips.enabled", originalFipsEnabled);
-            setProperty("fips.security.provider", originalFipsProvider);
+            Class.forName(CryptoUtils.class.getName(), true, loader);
+
+            assertFalse("CXF must not load a cryptographic provider in FIPS mode", loader.providerRequested);
+            assertArrayEquals("CXF must preserve the configured security providers",
+                              providers, Security.getProviders());
         }
     }
 
-    private static void setProperty(String name, String value) {
-        if (value == null) {
-            System.clearProperty(name);
-        } else {
-            System.setProperty(name, value);
+    private static final class ProviderTrackingClassLoader extends URLClassLoader {
+        private boolean providerRequested;
+
+        ProviderTrackingClassLoader(URL[] locations) {
+            super(locations, CryptoUtilsFipsTest.class.getClassLoader());
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if ("org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider".equals(name)) {
+                providerRequested = true;
+                throw new ClassNotFoundException(name);
+            }
+            if (CryptoUtils.class.getName().equals(name) || JavaUtils.class.getName().equals(name)) {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> loaded = findLoadedClass(name);
+                    if (loaded == null) {
+                        loaded = findClass(name);
+                    }
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+            }
+            return super.loadClass(name, resolve);
         }
     }
 }
