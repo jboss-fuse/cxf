@@ -287,9 +287,10 @@ public class STSRESTTest extends AbstractBusClientServerTestBase {
             .query("appliesTo", "https://localhost:8081/tripleit/")
             .accept(MediaType.APPLICATION_XML);
         Response response = client.get();
-        String ret = response.readEntity(String.class);
-        assertTrue(ret.contains("The specified request failed"));
-        
+        // An unknown AppliesTo must be rejected by the STS with a server error. In CXF 4.2.5
+        // (upstream 0fbf8aca91a) the Undertow 500 error page no longer echoes the exception message
+        // by default, so assert on the rejection status rather than the response body text.
+        assertEquals(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode(), response.getStatus());
     }
 
     @org.junit.Test
